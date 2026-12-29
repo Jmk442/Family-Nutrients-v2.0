@@ -44,7 +44,7 @@ const COMPLEX_NEEDS = ["texturemodified", "nutdrinks", "fodmap", "diabetic", "al
 // Stage 1: display/prompt hint only. Stage 2: clinician-locked enforcement.
 const IDDSI_LEVELS = [
   { level: 0, label: "Thin", description: "Normal fluids" },
-  { level: 1, label: "Slightly thick", description: "Mildly thickened" },
+  { level: 1, label: "Slightly thick", description: "Thicker than water" },
   { level: 2, label: "Mildly thick", description: "Nectar-like" },
   { level: 3, label: "Moderately thick", description: "Liquidised" },
   { level: 4, label: "Extremely thick / Puréed", description: "Smooth purée" },
@@ -57,6 +57,10 @@ function uid() {
   return Math.random().toString(36).slice(2, 9);
 }
 
+const COMMON_ALLERGENS = [
+  "Peanut", "Tree nuts", "Milk", "Egg", "Wheat", "Soy", "Sesame", "Fish", "Shellfish", "Lupin",
+];
+
 type Step = "household" | "members" | "member-detail" | "budget" | "done";
 
 export default function OnboardingFlow({ onComplete, initialProfile = null }: Props) {
@@ -65,6 +69,7 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
   const [members, setMembers] = useState<FamilyMember[]>(initialProfile?.members ?? []);
   const [editingMember, setEditingMember] = useState<FamilyMember | null>(null);
   const [showAttendance, setShowAttendance] = useState(false);
+  const [otherAllergens, setOtherAllergens] = useState("");
   const [weeklyBudget, setWeeklyBudget] = useState(initialProfile?.weeklyBudget ?? 200);
   const [budgetFlexible, setBudgetFlexible] = useState(initialProfile?.budgetFlexible ?? false);
 
@@ -78,15 +83,35 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
       attendanceDays: [],
     };
     setEditingMember(m);
+    setOtherAllergens("");
     setShowAttendance(false);
     setStep("member-detail");
   };
 
+  const toggleAllergen = (allergen: string) => {
+    if (!editingMember) return;
+    const current = editingMember.allergens ?? [];
+    const next = current.includes(allergen)
+      ? current.filter((a) => a !== allergen)
+      : [...current, allergen];
+    setEditingMember({ ...editingMember, allergens: next });
+  };
+
+  // Listed foods, including anything typed but not yet added
+  const allergensOf = (m: FamilyMember) => {
+    const typed = otherAllergens.split(",").map((a) => a.trim()).filter(Boolean);
+    return m.needs.includes("allergies") ? [...new Set([...(m.allergens ?? []), ...typed])] : [];
+  };
+
+  const needsAllergens = (m: FamilyMember) =>
+    m.needs.includes("allergies") && allergensOf(m).length === 0;
+
   const saveMember = () => {
-    if (!editingMember || !editingMember.name.trim()) return;
+    if (!editingMember || !editingMember.name.trim() || needsAllergens(editingMember)) return;
     // Empty attendanceDays means "all 7 days" — normalise
     const memberToSave: FamilyMember = {
       ...editingMember,
+      allergens: allergensOf(editingMember),
       attendanceDays: editingMember.attendanceDays?.length === 7
         ? []
         : editingMember.attendanceDays,
@@ -105,7 +130,8 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
   };
 
   const editMember = (m: FamilyMember) => {
-    setEditingMember({ ...m });
+    setEditingMember({ ...m, allergens: m.allergens?.filter((a) => COMMON_ALLERGENS.includes(a)) });
+    setOtherAllergens((m.allergens ?? []).filter((a) => !COMMON_ALLERGENS.includes(a)).join(", "));
     setShowAttendance((m.attendanceDays?.length ?? 0) > 0 && (m.attendanceDays?.length ?? 7) < 7);
     setStep("member-detail");
   };
@@ -406,6 +432,54 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
                 </div>
               </div>
 
+              {/* Allergens — required when food allergies is selected */}
+              {editingMember.needs.includes("allergies") && (
+                <div
+                  className="rounded-2xl px-4 py-4"
+                  style={{ background: "#fdf0ee", border: "1px solid #e8b9b3" }}
+                >
+                  <p id="allergen-label" className="text-sm font-medium mb-1" style={{ color: "#8a2a1f" }}>
+                    Which foods is {editingMember.name || "this person"} allergic to?
+                  </p>
+                  <p className="text-xs mb-3" style={{ color: "#8a2a1f" }}>
+                    Choose at least one, or type it below. Always check food labels yourself.
+                  </p>
+                  <div className="flex flex-wrap gap-2 mb-3" role="group" aria-labelledby="allergen-label">
+                    {COMMON_ALLERGENS.map((allergen) => {
+                      const selected = (editingMember.allergens ?? []).includes(allergen);
+                      return (
+                        <button
+                          key={allergen}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => toggleAllergen(allergen)}
+                          className="px-3 py-2 rounded-xl border text-sm font-medium transition-all"
+                          style={{
+                            background: selected ? "#8a2a1f" : "#ffffff",
+                            color: selected ? "#ffffff" : "#1a1a1a",
+                            borderColor: selected ? "#8a2a1f" : "#e8b9b3",
+                          }}
+                        >
+                          {allergen}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <label htmlFor="other-allergens" className="block text-xs font-medium mb-1" style={{ color: "#8a2a1f" }}>
+                    Other foods, separated by commas
+                  </label>
+                  <input
+                    id="other-allergens"
+                    type="text"
+                    placeholder="e.g. kiwi, mustard"
+                    value={otherAllergens}
+                    onChange={(e) => setOtherAllergens(e.target.value)}
+                    className="w-full px-3 py-3 rounded-xl border text-sm text-gray-900"
+                    style={{ background: "#ffffff", borderColor: "#e8b9b3" }}
+                  />
+                </div>
+              )}
+
               {/* IDDSI level selector — shown when texture-modified is selected */}
               {editingMember.needs.includes("texturemodified") && (
                 <div
@@ -418,7 +492,7 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
                       className="ml-2 text-xs px-2 py-0.5 rounded-full"
                       style={{ background: "#b3cce8", color: "#1a4a7a" }}
                     >
-                      Display only — Stage 1
+                      Used by the AI as a hint
                     </span>
                   </p>
                   <p className="text-xs mb-3" style={{ color: "#2a5a8a" }}>
@@ -465,7 +539,7 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
                 </div>
               )}
 
-              {/* Professional notes placeholder — display only in Stage 1 */}
+              {/* Professional notes — sent to the AI as planning context */}
               {hasComplexNeeds(editingMember) && (
                 <div
                   className="rounded-2xl px-4 py-4"
@@ -477,7 +551,7 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
                       className="ml-2 text-xs px-2 py-0.5 rounded-full"
                       style={{ background: "#e8d5a3", color: "#7a5500" }}
                     >
-                      Display only
+                      Sent to the AI
                     </span>
                   </p>
                   <p className="text-xs mb-2" style={{ color: "#9a7020" }}>
@@ -485,7 +559,7 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
                     These are shown to the AI to help plan meals — they do not replace professional advice.
                   </p>
                   <textarea
-                    placeholder="e.g. IDDSI Level 4 minced & moist per SP review June 2025. Supplement: Fortisip Compact x1 with lunch."
+                    placeholder="e.g. IDDSI Level 5 minced & moist per SP review June 2025. Supplement: Fortisip Compact x1 with lunch."
                     value={editingMember.professionalNotes ?? ""}
                     onChange={(e) =>
                       setEditingMember({ ...editingMember, professionalNotes: e.target.value })
@@ -556,9 +630,14 @@ export default function OnboardingFlow({ onComplete, initialProfile = null }: Pr
               )}
             </div>
 
+            {needsAllergens(editingMember) && (
+              <p className="mt-6 text-sm" role="status" style={{ color: "#8a2a1f" }}>
+                Add at least one food allergy before saving.
+              </p>
+            )}
             <button
               onClick={saveMember}
-              disabled={!editingMember.name.trim()}
+              disabled={!editingMember.name.trim() || needsAllergens(editingMember)}
               className="mt-8 w-full py-5 rounded-2xl text-white font-semibold text-base transition-all active:scale-95 disabled:opacity-40"
               style={{ background: "#1a6b55" }}
             >

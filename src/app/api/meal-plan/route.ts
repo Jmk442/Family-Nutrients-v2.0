@@ -1,10 +1,17 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { NextRequest, NextResponse } from "next/server";
-import type { FamilyProfile } from "@/app/page";
+import {
+  findAllergenIssues,
+  freeWording,
+  readPlan,
+  validateProfile,
+  type AllergenIssue,
+} from "@/lib/mealPlanSafety";
+import { checkRateLimit } from "@/lib/rateLimit";
 
 export const maxDuration = 120; // override Next.js default 30s limit
 
-const client = new Anthropic();
+const MAX_BODY_BYTES = 32_000;
 
 // Typed to match MealServingMode in MealPlanView
 type MealServingMode =
@@ -65,12 +72,12 @@ const MOCK_PLAN = {
     { store: "ALDI", items: 14, est: 38, savings: 12, keyItems: ["frozen veg", "wraps", "rice"] },
   ],
   weeklyTotal: 103,
-  nutritionHighlight: "Mock plan — set MOCK_MEAL_PLAN=true in .env.local to enable this mode, or leave unset for live AI.",
+  nutritionHighlight: "Sample plan only. It ignores your family's allergies, textures and dietary needs. Do not cook from it.",
   planMeta: {
-    planSource: "ai" as const,
+    planSource: "template" as const,
     authorityLevel: "flexible" as const,
     generatedAt: new Date().toISOString(),
-    auditTrail: ["Mock mode active — no real AI call was made"],
+    auditTrail: ["Sample mode is on. No AI call was made."],
   },
 };
 
@@ -125,19 +132,55 @@ function parseMealPlanResponse(text: string): unknown {
   throw new Error("JSON parse failed");
 }
 
-export async function POST(req: NextRequest) {
-  const profile: FamilyProfile = await req.json();
+function correctionNote(issues: AllergenIssue[]): string {
+  if (issues.length === 0) return "";
+  const lines = issues.slice(0, 20).map(
+    (i) => `- ${i.day} ${i.meal}: ${i.member} is allergic to ${i.allergen}, but the plan names "${i.found}"`
+  );
+  return `\n\nYour previous plan failed the allergen check. Make a new plan that fixes these:\n${lines.join("\n")}`;
+}
 
-  if (process.env.MOCK_MEAL_PLAN === "true" || !process.env.ANTHROPIC_API_KEY) {
+export async function POST(req: NextRequest) {
+  const tooLarge = () =>
+    NextResponse.json({ error: "The family profile is too large to process." }, { status: 413 });
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) return tooLarge();
+  const body = await req.text();
+  if (Buffer.byteLength(body) > MAX_BODY_BYTES) return tooLarge();
+
+  let input: unknown;
+  try {
+    input = JSON.parse(body);
+  } catch {
+    return NextResponse.json({ error: "The family profile could not be read." }, { status: 400 });
+  }
+  const checked = validateProfile(input);
+  if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
+  const { profile } = checked;
+
+  // The sample plan is for local development only and is always labelled as a sample.
+  if (process.env.MOCK_MEAL_PLAN === "true" && process.env.NODE_ENV !== "production") {
     return NextResponse.json(MOCK_PLAN);
   }
 
-  if (!profile.members?.length) {
+  if (!process.env.ANTHROPIC_API_KEY) {
+    console.error("Meal plan API: ANTHROPIC_API_KEY is not set");
     return NextResponse.json(
-      { error: "Add at least one family member in your profile before generating a meal plan." },
-      { status: 400 }
+      { error: "Meal planning is not available right now. No plan was created." },
+      { status: 503 }
     );
   }
+
+  // Vercel sets this header itself. Other hosts must do the same for the limit to hold.
+  const clientKey = req.headers.get("x-forwarded-for")?.split(",")[0].trim() || "unknown";
+  const limit = checkRateLimit(clientKey);
+  if (!limit.allowed) {
+    return NextResponse.json(
+      { error: `Too many plans requested. Please try again in ${Math.ceil(limit.retryAfterSeconds / 60)} minutes.` },
+      { status: 429, headers: { "Retry-After": String(limit.retryAfterSeconds) } }
+    );
+  }
+
+  const client = new Anthropic();
 
   // Build per-member context including which dietary rules are safety-level
   const memberSummaries = profile.members.map((m) => {
@@ -151,7 +194,10 @@ export async function POST(req: NextRequest) {
     const iddsi = m.iddsiLevel !== undefined
       ? ` | IDDSI Level ${m.iddsiLevel} texture-modified meals required`
       : "";
-    return `- ${m.name} (${m.role}${m.age ? `, age ${m.age}` : ""}): ${needsStr}${days}${iddsi}${profNotes}`;
+    const allergens = m.allergens?.length
+      ? ` | ALLERGIC TO: ${m.allergens.join(", ")} (never serve; if the shared dish contains one, this person's memberVariants entry must state ${m.allergens.map((a) => `"${freeWording(a)}"`).join(", ")})`
+      : "";
+    return `- ${m.name} (${m.role}${m.age ? `, age ${m.age}` : ""}): ${needsStr}${allergens}${days}${iddsi}${profNotes}`;
   }).join("\n");
 
   // Identify which members have meat-free requirements (for split logic)
@@ -262,19 +308,21 @@ Respond ONLY with a valid JSON object in this exact structure (no markdown, no c
 
   try {
     let lastRaw = "";
-    let plan: unknown;
+    let plan: ReturnType<typeof readPlan> = null;
+    let issues: AllergenIssue[] = [];
     const tokenLimits = [16000, 24000];
 
     for (let attempt = 0; attempt < tokenLimits.length; attempt++) {
       const maxTokens = tokenLimits[attempt];
       const message = await callWithRetry(() =>
-        client.messages.create({
+        // Streamed because the SDK refuses non-streaming calls at the second token limit
+        client.messages.stream({
           model: "claude-opus-4-8",
           max_tokens: maxTokens,
           thinking: { type: "adaptive" },
           output_config: { effort: "medium" },
-          messages: [{ role: "user", content: prompt }],
-        })
+          messages: [{ role: "user", content: prompt + correctionNote(issues) }],
+        }).finalMessage()
       );
 
       const wasTruncated = message.stop_reason === "max_tokens";
@@ -297,15 +345,15 @@ Respond ONLY with a valid JSON object in this exact structure (no markdown, no c
 
       lastRaw = textBlock.text;
       try {
-        plan = parseMealPlanResponse(lastRaw);
-        break;
+        plan = readPlan(parseMealPlanResponse(lastRaw));
+        if (!plan) throw new Error("Plan is incomplete");
       } catch {
         console.error(
           "Meal plan JSON parse error on attempt",
           attempt + 1,
           wasTruncated ? "(truncated)" : "",
-          "tail:",
-          lastRaw.slice(-200)
+          "length:",
+          lastRaw.length
         );
         if (attempt === tokenLimits.length - 1) {
           return NextResponse.json(
@@ -317,7 +365,23 @@ Respond ONLY with a valid JSON object in this exact structure (no markdown, no c
             { status: 500 }
           );
         }
+        continue;
       }
+
+      issues = findAllergenIssues(plan, profile);
+      if (issues.length === 0) break;
+      console.error("Meal plan failed the allergen check on attempt", attempt + 1, "issues:", issues.length);
+      plan = null;
+    }
+
+    if (issues.length > 0) {
+      return NextResponse.json(
+        {
+          error:
+            "We could not make a plan that passed the allergy check, so we have not shown one. Please try again.",
+        },
+        { status: 422 }
+      );
     }
 
     if (!plan) {
@@ -327,7 +391,16 @@ Respond ONLY with a valid JSON object in this exact structure (no markdown, no c
       );
     }
 
-    return NextResponse.json(plan);
+    const { auditTrail, ...rest } = plan;
+    return NextResponse.json({
+      ...rest,
+      planMeta: {
+        planSource: "ai",
+        authorityLevel: "flexible",
+        generatedAt: new Date().toISOString(),
+        auditTrail,
+      },
+    });
   } catch (err: unknown) {
     const status = (err as { status?: number })?.status;
     const message = err instanceof Error ? err.message : "Unknown error";
