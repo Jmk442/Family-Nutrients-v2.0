@@ -206,7 +206,6 @@ export default function MealPlanView({ profile, onBack, initialSavedPlan = null 
     })),
     shopping: [],
     weeklyTotal: 0,
-    nutritionHighlight: "Loaded saved plan names. Generate a new plan for full pricing and adaptations.",
     planMeta: {
       planSource: "manual",
       authorityLevel: "flexible",
@@ -263,19 +262,8 @@ export default function MealPlanView({ profile, onBack, initialSavedPlan = null 
   };
 
   const loadSavedPlan = (saved: SavedMealPlan) => {
-    if (!plan) return;
-    const savedMap = new Map(saved.days.map((d) => [d.day, d]));
-    const nextDays = plan.days.map((day) => {
-      const savedDay = savedMap.get(day.day);
-      if (!savedDay) return day;
-      return {
-        ...day,
-        breakfast: { ...day.breakfast, name: savedDay.breakfast },
-        lunch: { ...day.lunch, name: savedDay.lunch },
-        dinner: { ...day.dinner, name: savedDay.dinner },
-      };
-    });
-    setPlan({ ...plan, days: nextDays });
+    // Only meal names are saved, so never pair them with another plan's plate notes.
+    setPlan(buildPlanFromSaved(saved));
     setTab("meals");
     setSelectedDay(0);
     setSaveNotice(`Loaded "${saved.name}"`);
@@ -289,6 +277,12 @@ export default function MealPlanView({ profile, onBack, initialSavedPlan = null 
   const totalSpend = plan?.shopping.reduce((acc: number, s: StoreEntry) => acc + s.est, 0) ?? plan?.weeklyTotal ?? 0;
 
   const dayPlan = plan?.days[selectedDay];
+
+  // Only a freshly generated AI plan has been through the allergen check
+  const planSource = plan?.planMeta?.planSource;
+  const isSample = planSource === "template";
+  const isChecked = planSource === "ai";
+  const hasAllergies = profile.members.some((m) => m.needs.includes("allergies"));
 
   // Members who are attending on the selected day
   const attendingMembers = profile.members.filter((m) => {
@@ -329,7 +323,7 @@ export default function MealPlanView({ profile, onBack, initialSavedPlan = null 
         {/* Plan source indicator */}
         {plan?.planMeta && (
           <p className="mt-1 text-xs" style={{ color: "rgba(255,255,255,0.5)" }}>
-            {plan.planMeta.planSource === "ai" ? "AI-generated · " : ""}
+            {isChecked ? "AI-generated · " : isSample ? "Sample only · " : "Saved meal names · "}
             {plan.planMeta.authorityLevel === "flexible" ? "Flexible plan" : plan.planMeta.authorityLevel}
           </p>
         )}
@@ -393,7 +387,7 @@ export default function MealPlanView({ profile, onBack, initialSavedPlan = null 
                 />
                 <button
                   onClick={confirmSave}
-                  disabled={!saveName.trim()}
+                  disabled={!saveName.trim() || isSample}
                   className="px-4 py-2.5 rounded-xl text-sm font-semibold text-white disabled:opacity-40"
                   style={{ background: "#1a6b55" }}
                 >
@@ -447,11 +441,26 @@ export default function MealPlanView({ profile, onBack, initialSavedPlan = null 
                 )}
               </div>
             </details>
+            {isSample && (
+              <p role="alert" className="mb-5 rounded-2xl px-4 py-3 text-sm font-semibold" style={{ background: "#fde8e8", color: "#8a2a1f" }}>
+                Sample plan only. It ignores your family&apos;s allergies, textures and dietary needs. Do not cook from it.
+              </p>
+            )}
+            {!isSample && !isChecked && (
+              <p role="alert" className="mb-5 rounded-2xl px-4 py-3 text-sm" style={{ background: "#fde8e8", color: "#8a2a1f" }}>
+                These are saved meal names only. Each person&apos;s changes were not saved, and the meals have not been checked for allergies. Go back and build a new plan before cooking for anyone with a dietary need.
+              </p>
+            )}
+            {isChecked && hasAllergies && (
+              <p className="mb-5 rounded-2xl px-4 py-3 text-sm" style={{ background: "#fdf0ee", color: "#8a2a1f" }}>
+                We looked for your family&apos;s listed allergens in the meal wording. This cannot catch every hidden ingredient, so check every label and recipe.
+              </p>
+            )}
             {/* MEALS TAB */}
             {tab === "meals" && (
               <div>
                 {/* Nutrition highlight */}
-                {plan.nutritionHighlight && (
+                {isChecked && plan.nutritionHighlight && (
                   <div
                     className="rounded-2xl px-4 py-3 mb-5 text-sm"
                     style={{ background: "#d4e9e2", color: "#0d5c48" }}
@@ -570,7 +579,7 @@ export default function MealPlanView({ profile, onBack, initialSavedPlan = null 
                                     color: hasVariant ? "#92400e" : "#0d5c48",
                                   }}
                                 >
-                                  {hasVariant ? "⚑" : "✓"} {m.name}
+                                  {hasVariant ? "⚑ " : isChecked ? "✓ " : ""}{m.name}
                                 </span>
                               );
                             })}

@@ -36,6 +36,8 @@ export type FamilyMember = {
   role: "adult" | "child" | "grandparent" | "other";
   age?: string;
   needs: string[];
+  // Foods this person is allergic to. Required when needs includes "allergies"
+  allergens?: string[];
   // Which days of the week this person eats at home (all 7 if absent)
   attendanceDays?: string[];
   // Locked/display-only placeholders for Stage 1 — not enforced by AI yet
